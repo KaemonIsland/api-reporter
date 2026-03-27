@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.egg-info/
+dist/
+build/
+*.pyc
+.eggs/
+
+# Generated reports
+*.openapi.json
+api_report.*
