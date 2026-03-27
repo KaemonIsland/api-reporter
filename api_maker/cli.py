@@ -14,6 +14,7 @@ from rich.panel import Panel
 from rich.text import Text
 
 from api_maker.capture import capture_requests, interactive_capture
+from api_maker.crawler import crawl_and_capture, CrawlConfig, CrawlStats
 from api_maker.analyzer import analyze_exchanges
 from api_maker.reporter import save_report, to_markdown, to_openapi, to_json
 from api_maker.viewer import serve_viewer, export_html
@@ -314,6 +315,115 @@ def export_html_cmd(report_file, output):
     path = export_html(data, output)
     console.print(f"[green]✓[/] Exported viewer to [bold]{path}[/]")
     console.print(f"[dim]Open in your browser: file://{os.path.abspath(path)}[/]")
+
+
+@cli.command()
+@click.argument("url")
+@click.option("-o", "--output", default="api_report", help="Output file path (without extension).")
+@click.option("-f", "--format", "fmt", type=click.Choice(["all", "json", "openapi", "markdown"]), default="all", help="Output format.")
+@click.option("--max-pages", default=50, type=int, help="Maximum number of pages to crawl.")
+@click.option("--max-depth", default=4, type=int, help="Maximum link-following depth.")
+@click.option("--delay", default=1.5, type=float, help="Seconds to wait between page loads (politeness).")
+@click.option("--headless/--no-headless", default=True, help="Run browser in headless mode.")
+@click.option("--wait", default=2, type=float, help="Seconds to wait for async requests after page load.")
+@click.option("--scroll/--no-scroll", default=True, help="Scroll pages to trigger lazy content.")
+@click.option("--include-third-party/--first-party-only", default=False, help="Include third-party API calls.")
+@click.option("--include-all/--api-only", default=False, help="Include non-API requests in analysis.")
+@click.option("--no-robots", is_flag=True, help="Ignore robots.txt (not recommended).")
+@click.option("--include-subdomains/--same-host", default=True, help="Follow links to subdomains.")
+@click.option("--url-pattern", default=None, help="Regex: only crawl URLs matching this pattern.")
+@click.option("--exclude-pattern", default=None, help="Regex: skip URLs matching this pattern.")
+@click.option("--browser", type=click.Choice(["chromium", "firefox", "webkit"]), default="chromium", help="Browser engine to use.")
+def crawl(url, output, fmt, max_pages, max_depth, delay, headless, wait, scroll,
+          include_third_party, include_all, no_robots, include_subdomains,
+          url_pattern, exclude_pattern, browser):
+    """Crawl a website to discover all API endpoints.
+
+    Follows links within the site, capturing network traffic on each page.
+    Respects robots.txt and rate limits to avoid overloading the server.
+
+    Example:
+        api-maker crawl https://edhrec.com
+        api-maker crawl https://edhrec.com --max-pages 100 --delay 2
+        api-maker crawl https://edhrec.com --exclude-pattern "/articles/"
+    """
+    console.print(Panel.fit(
+        f"[bold cyan]API Maker[/] — Crawling [bold]{url}[/]\n"
+        f"[dim]Max {max_pages} pages · {delay}s delay · Depth {max_depth}[/]",
+        border_style="cyan",
+    ))
+
+    config = CrawlConfig(
+        max_pages=max_pages,
+        max_depth=max_depth,
+        delay=delay,
+        headless=headless,
+        wait_after_load=wait,
+        scroll=scroll,
+        respect_robots=not no_robots,
+        include_subdomains=include_subdomains,
+        url_pattern=url_pattern,
+        exclude_pattern=exclude_pattern,
+        browser_type=browser,
+    )
+
+    api_count = {"count": 0}
+
+    def on_exchange(ex):
+        if ex.is_api_call:
+            api_count["count"] += 1
+
+    def on_page(page_url, stats: CrawlStats):
+        truncated = page_url if len(page_url) <= 80 else page_url[:77] + "..."
+        console.print(
+            f"  [dim][{stats.pages_visited + 1}/{max_pages}][/] "
+            f"[cyan]{truncated}[/] "
+            f"[dim]({stats.api_exchanges_captured} API calls so far)[/]"
+        )
+
+    exchanges, stats = asyncio.run(crawl_and_capture(
+        url, config=config,
+        on_exchange=on_exchange,
+        on_page=on_page,
+    ))
+
+    console.print()
+    console.print(f"[green]✓[/] Crawled [bold]{stats.pages_visited}[/] pages in {stats.elapsed:.1f}s ({stats.pages_per_minute:.1f} pages/min)")
+    console.print(f"[green]✓[/] Captured [bold]{stats.exchanges_captured}[/] network exchanges ({stats.api_exchanges_captured} API calls)")
+    if stats.pages_skipped_robots:
+        console.print(f"[yellow]![/] Skipped {stats.pages_skipped_robots} URLs blocked by robots.txt")
+    if stats.pages_failed:
+        console.print(f"[yellow]![/] {stats.pages_failed} pages failed to load")
+
+    # Analyze
+    with console.status("[bold green]Analyzing captured traffic..."):
+        api = analyze_exchanges(
+            exchanges,
+            url,
+            include_non_api=include_all,
+            first_party_only=not include_third_party,
+        )
+
+    console.print(f"[green]✓[/] Discovered [bold]{len(api.endpoints)}[/] unique endpoints")
+
+    if api.endpoints:
+        _print_endpoints_table(api)
+
+    # Save reports
+    saved = save_report(api, output, fmt)
+    console.print()
+    for path in saved:
+        console.print(f"[green]✓[/] Saved: [bold]{path}[/]")
+
+    # Also export HTML viewer
+    html_path = export_html(to_json(api), f"{output}.html")
+    console.print(f"[green]✓[/] Saved: [bold]{html_path}[/]")
+
+    console.print(Panel.fit(
+        f"[bold green]Done![/] Found {len(api.endpoints)} endpoints across {stats.pages_visited} pages.\n"
+        f"[dim]Run [bold]api-maker view {output}.json[/bold] to open the interactive viewer.[/]",
+        border_style="green",
+    ))
 
 
 def _print_endpoints_table(api):
